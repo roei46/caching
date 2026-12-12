@@ -38,7 +38,59 @@ reject `null` values.
 
 ## 1. Memory Tracking Strategy
 
-Not decided yet (milestone 3).
+**Approach chosen:** an estimated size per entry, computed once on SET, plus a
+running total per namespace.
+
+**What's counted:** `len(key) + len(json.dumps(value)) + 50`.
+- Key and value: their length as JSON text. Values arrive as JSON, so every
+  value can be measured the same way (strings, numbers, nested objects).
+- `ENTRY_OVERHEAD_BYTES = 50`: a fixed estimate for what every entry costs no
+  matter its content (the `CacheEntry` object, `expires_at`, the dictionary
+  slot). Without it, many tiny entries would look almost free.
+- It's an estimate, not exact RAM. `sys.getsizeof` was rejected: for a dict or
+  list it counts only the outer object, not what's inside, so a dict holding
+  1 MB looks the same as one holding a short string.
+
+**Running total:** `memory_used[namespace]` is updated on every change, so
+checking "does it fit?" is O(1) instead of summing all keys on every SET.
+The size is stored on each entry (`CacheEntry.size`) so it can be subtracted
+when the key leaves: DELETE, expiry on read, background cleanup, eviction,
+and when a key is overwritten.
+
+**Eviction trigger:** on SET, when `memory_used + new size > max_memory_bytes`.
+**How much to evict:** exactly enough — remove entries one by one until the new
+entry fits (no extra free-space target yet).
+**Which entry:** the oldest inserted (FIFO). Python dicts keep insertion order,
+so the oldest key is `next(iter(namespace_data))`, O(1). Smarter policies come
+in section 3.
+
+**Order on SET (matters):**
+1. If the key already exists, remove the old version and subtract its size.
+2. Evict until the new entry fits.
+3. Store the new entry and add its size.
+
+Removing the old version *after* evicting caused two bugs while building this:
+the old size was subtracted twice when the key being updated was also the
+oldest, and unrelated keys were evicted because eviction still counted the old
+version.
+
+**Entry bigger than the whole limit:** rejected before touching anything —
+`put_cache` returns `None` and the API answers 413. Otherwise eviction would
+empty the namespace and still not fit.
+
+**Limit:** one `max_memory_bytes` per `CacheStore` for now (default 1,000,000),
+applied to each namespace. Per-namespace limits come with namespace
+configuration.
+
+**Side effect:** an overwritten key is removed and re-inserted, so for FIFO it
+moves to the newest position.
+
+**Known limitations:**
+- The size is an estimate, not the real RAM used.
+- `json.dumps` runs on every SET, so measuring costs time proportional to the
+  value's size.
+- No `max_keys` limit yet.
+- FIFO ignores how often or how recently a key is used (LRU/LFU later).
 
 ---
 

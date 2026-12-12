@@ -166,3 +166,58 @@ def test_clean_cache_removes_only_expired(monkeypatch: pytest.MonkeyPatch) -> No
     store.clean_cache()
 
     assert list(store.cache["users"]) == ["42", "no_ttl"]
+
+
+def test_eviction_removes_oldest_when_full() -> None:
+    store = CacheStore(max_memory_bytes=150)
+
+    store.put_cache(namespace="users", key="a", item=PutRequest(value="x"))
+    store.put_cache(namespace="users", key="b", item=PutRequest(value="x"))
+    store.put_cache(namespace="users", key="c", item=PutRequest(value="x"))
+
+    assert list(store.cache["users"]) == ["b", "c"]
+    assert store.memory_used["users"] == 108
+
+
+def test_update_does_not_evict_other_keys() -> None:
+    store = CacheStore(max_memory_bytes=110)
+
+    store.put_cache(namespace="users", key="a", item=PutRequest(value="x"))
+    store.put_cache(namespace="users", key="b", item=PutRequest(value="x"))
+    store.put_cache(namespace="users", key="a", item=PutRequest(value="y"))
+
+    assert sorted(store.cache["users"]) == ["a", "b"]
+    assert store.memory_used["users"] == 108
+
+
+def test_memory_goes_down_on_delete_and_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = CacheStore()
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+
+    store.put_cache(namespace="users", key="a", item=PutRequest(value="x"))
+    store.put_cache(
+        namespace="users", key="b", item=PutRequest(value="x", ttl_seconds=100)
+    )
+    assert store.memory_used["users"] == 108
+
+    store.delete_cache(namespace="users", key="a")
+    assert store.memory_used["users"] == 54
+
+    monkeypatch.setattr(time, "time", lambda: 1200.0)
+    store.clean_cache()
+    assert store.memory_used["users"] == 0
+
+
+def test_entry_bigger_than_limit_is_rejected() -> None:
+    store = CacheStore(max_memory_bytes=100)
+    store.put_cache(namespace="users", key="a", item=PutRequest(value="x"))
+
+    result = store.put_cache(
+        namespace="users", key="big", item=PutRequest(value="x" * 200)
+    )
+
+    assert result is None
+    assert list(store.cache["users"]) == ["a"]
+    assert store.memory_used["users"] == 54

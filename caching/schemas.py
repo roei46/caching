@@ -12,4 +12,5 @@ class PutRequest(BaseModel):
 @dataclass
 class CacheEntry:
     value: Any
+    size: int
     expires_at: float | None = None

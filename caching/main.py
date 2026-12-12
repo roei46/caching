@@ -35,7 +35,6 @@ def get_ttl(namespace: str, key: str) -> dict[str, Any]:
 
     if value is None:
         raise HTTPException(status_code=404, detail="Key not found")
-
     return {"ttl_remaining": value}
 
 
@@ -48,8 +47,12 @@ def is_exist(namespace: str, key: str) -> dict[str, Any]:
 
 @app.put("/cache/{namespace}/{key}", status_code=201)
 def put_cache(namespace: str, key: str, item: PutRequest) -> dict[str, Any]:
+    value = store.put_cache(namespace=namespace, key=key, item=item)
 
-    return store.put_cache(namespace=namespace, key=key, item=item)
+    if value is None:
+        raise HTTPException(status_code=413, detail="too large")
+    else:
+        return value
 
 
 @app.get("/cache/{namespace}/{key}", status_code=200)
