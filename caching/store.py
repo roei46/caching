@@ -1,23 +1,73 @@
+import time
 from typing import Any
 
-from caching.schemas import PutRequest
+from caching.schemas import CacheEntry, PutRequest
 
 
 class CacheStore:
     def __init__(self) -> None:
-        self.cache: dict[str, dict[str, Any]] = {}
+        self.cache: dict[str, dict[str, CacheEntry]] = {}
+
+    def update_ttl(self, namespace: str, key: str, ttl: float) -> bool:
+        value = self.get_cache(namespace=namespace, key=key)
+
+        if value is None:
+            return False
+
+        expires_at = time.time() + ttl
+
+        self.cache[namespace][key].expires_at = expires_at
+
+        return True
+
+    def ttl_left(self, namespace: str, key: str) -> float | None:
+        value = self.get_cache(namespace=namespace, key=key)
+
+        if value is None:
+            return None
+
+        if value is not None and value.get("ttl_remaining") is not None:
+            return float(value["ttl_remaining"])
+
+        return -1
+
+    def is_exist(self, namespace: str, key: str) -> bool:
+        value = self.get_cache(namespace=namespace, key=key)
+        if value is None:
+            return False
+        else:
+            return True
 
     def put_cache(self, namespace: str, key: str, item: PutRequest) -> dict[str, Any]:
-        self.cache.setdefault(namespace, {})[key] = item.value
-        return {"stored": True, "expires_at": None}
+        expires_at = None
+        if item.ttl_seconds is not None:
+            expires_at = time.time() + item.ttl_seconds
+
+        self.cache.setdefault(namespace, {})[key] = CacheEntry(
+            value=item.value, expires_at=expires_at
+        )
+        return {"stored": True, "expires_at": expires_at}
 
     def get_cache(self, namespace: str, key: str) -> dict[str, Any] | None:
         namespace_data = self.cache.get(namespace)
-
         if namespace_data is None or key not in namespace_data:
             return None
+
+        entry = namespace_data[key]
+        if entry.expires_at is not None and time.time() > entry.expires_at:
+            del namespace_data[key]
+            return None
+
+        if entry.expires_at is not None:
+            return {
+                "value": entry.value,
+                "ttl_remaining": entry.expires_at - time.time(),
+            }
         else:
-            return {"value": namespace_data[key], "ttl_remaining": None}
+            return {
+                "value": entry.value,
+                "ttl_remaining": None,
+            }
 
     def delete_cache(self, namespace: str, key: str) -> bool:
         namespace_data = self.cache.get(namespace)
@@ -26,3 +76,9 @@ class CacheStore:
 
         del namespace_data[key]
         return True
+
+    def clean_cache(self) -> None:
+        for _namespace, keys in list(self.cache.items()):
+            for key, entry in list(keys.items()):
+                if entry.expires_at is not None and entry.expires_at <= time.time():
+                    del keys[key]

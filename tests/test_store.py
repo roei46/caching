@@ -1,3 +1,7 @@
+import time
+
+import pytest
+
 from caching.schemas import PutRequest
 from caching.store import CacheStore
 
@@ -65,3 +69,100 @@ def test_get_returns_None() -> None:
     )
 
     assert store.get_cache(namespace="users", key="41") is None
+
+
+def test_key_with_ttl_expires(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = CacheStore()
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+
+    store.put_cache(
+        namespace="users",
+        key="42",
+        item=PutRequest(value={"name": "Roei"}, ttl_seconds=300),
+    )
+
+    monkeypatch.setattr(time, "time", lambda: 1200.0)
+    assert store.get_cache(namespace="users", key="42") == {
+        "value": {"name": "Roei"},
+        "ttl_remaining": 100.0,
+    }
+
+    monkeypatch.setattr(time, "time", lambda: 1400.0)
+    assert store.get_cache(namespace="users", key="42") is None
+
+
+def test_key_without_ttl_never_expires(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = CacheStore()
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+
+    store.put_cache(
+        namespace="users", key="42", item=PutRequest(value={"name": "Roei"})
+    )
+
+    monkeypatch.setattr(time, "time", lambda: 1_000_000.0)
+    assert store.get_cache(namespace="users", key="42") == {
+        "value": {"name": "Roei"},
+        "ttl_remaining": None,
+    }
+
+
+def test_ttl_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = CacheStore()
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+
+    store.put_cache(
+        namespace="users", key="42", item=PutRequest(value="a", ttl_seconds=300)
+    )
+    store.put_cache(namespace="users", key="no_ttl", item=PutRequest(value="b"))
+
+    monkeypatch.setattr(time, "time", lambda: 1200.0)
+    assert store.ttl_left(namespace="users", key="42") == 100.0
+    assert store.ttl_left(namespace="users", key="no_ttl") == -1
+    assert store.ttl_left(namespace="users", key="never_saved") is None
+
+
+def test_update_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = CacheStore()
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+
+    store.put_cache(
+        namespace="users", key="42", item=PutRequest(value="a", ttl_seconds=300)
+    )
+
+    monkeypatch.setattr(time, "time", lambda: 1200.0)
+    assert store.update_ttl(namespace="users", key="42", ttl=60) is True
+    assert store.ttl_left(namespace="users", key="42") == 60.0
+    assert store.update_ttl(namespace="users", key="never_saved", ttl=60) is False
+
+
+def test_is_exist_false_after_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = CacheStore()
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+
+    store.put_cache(
+        namespace="users", key="42", item=PutRequest(value="a", ttl_seconds=300)
+    )
+
+    monkeypatch.setattr(time, "time", lambda: 1200.0)
+    assert store.is_exist(namespace="users", key="42") is True
+
+    monkeypatch.setattr(time, "time", lambda: 1400.0)
+    assert store.is_exist(namespace="users", key="42") is False
+
+
+def test_clean_cache_removes_only_expired(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = CacheStore()
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+
+    store.put_cache(
+        namespace="users", key="42", item=PutRequest(value="a", ttl_seconds=300)
+    )
+    store.put_cache(
+        namespace="users", key="7", item=PutRequest(value="b", ttl_seconds=100)
+    )
+    store.put_cache(namespace="users", key="no_ttl", item=PutRequest(value="c"))
+
+    monkeypatch.setattr(time, "time", lambda: 1200.0)
+    store.clean_cache()
+
+    assert list(store.cache["users"]) == ["42", "no_ttl"]
