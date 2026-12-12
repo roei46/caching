@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from caching.schemas import PutRequest
+from caching.schemas import EvictionPolicy, PutRequest
 from caching.store import CacheStore
 
 
@@ -221,3 +221,52 @@ def test_entry_bigger_than_limit_is_rejected() -> None:
     assert result is None
     assert list(store.cache["users"]) == ["a"]
     assert store.memory_used["users"] == 54
+
+
+def fill_three_keys(store: CacheStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """a: TTL 500, 2 reads (last at 1003); b: no TTL, 1 read (last at 1004);
+    c: TTL 50, 3 reads (last at 1005). Then d is saved and one key is evicted.
+    LRU -> a, LFU -> b, TTL -> c: each policy has a different victim."""
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    store.put_cache(
+        namespace="users", key="a", item=PutRequest(value="x", ttl_seconds=500)
+    )
+    monkeypatch.setattr(time, "time", lambda: 1001.0)
+    store.put_cache(namespace="users", key="b", item=PutRequest(value="x"))
+    monkeypatch.setattr(time, "time", lambda: 1002.0)
+    store.put_cache(
+        namespace="users", key="c", item=PutRequest(value="x", ttl_seconds=50)
+    )
+
+    monkeypatch.setattr(time, "time", lambda: 1003.0)
+    store.get_cache(namespace="users", key="a")
+    store.get_cache(namespace="users", key="a")
+    monkeypatch.setattr(time, "time", lambda: 1004.0)
+    store.get_cache(namespace="users", key="b")
+    monkeypatch.setattr(time, "time", lambda: 1005.0)
+    for _ in range(3):
+        store.get_cache(namespace="users", key="c")
+
+    monkeypatch.setattr(time, "time", lambda: 1006.0)
+    store.put_cache(namespace="users", key="d", item=PutRequest(value="x"))
+
+
+def test_lru_evicts_least_recently_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = CacheStore(max_memory_bytes=170, policy=EvictionPolicy.LRU)
+    fill_three_keys(store, monkeypatch)
+
+    assert sorted(store.cache["users"]) == ["b", "c", "d"]
+
+
+def test_lfu_evicts_least_frequently_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = CacheStore(max_memory_bytes=170, policy=EvictionPolicy.LFU)
+    fill_three_keys(store, monkeypatch)
+
+    assert sorted(store.cache["users"]) == ["a", "c", "d"]
+
+
+def test_ttl_policy_evicts_soonest_to_expire(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = CacheStore(max_memory_bytes=170, policy=EvictionPolicy.TTL)
+    fill_three_keys(store, monkeypatch)
+
+    assert sorted(store.cache["users"]) == ["a", "b", "d"]
