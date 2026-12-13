@@ -141,7 +141,70 @@ running app with a shortened sleep.
 
 ## 3. Data Structures for Eviction
 
-Not decided yet (milestone 4).
+**Policies:** LRU, LFU and TTL, as an `EvictionPolicy` enum. The policy is chosen
+once when the store is created (`CacheStore(policy=...)`, default LFU), not per
+request. In milestone 5 it moves to the namespace config, so each namespace can
+have its own.
+
+**Where it plugs in:** `put_cache` calls `evict_until_fits`, which removes keys
+while the new entry doesn't fit. Inside the loop, a `match` on the policy picks
+the next victim. The rest (subtract the size, delete the key) is the same for
+all policies.
+
+**Approach:** correct before fast. Each policy was first written with `min()`
+over all keys (O(n) per eviction) and tested, then replaced by a fast structure
+while the same tests kept passing.
+
+| Policy | Structure | On read / write | Finding the victim |
+|---|---|---|---|
+| LRU | `OrderedDict` per namespace (`self.cache`) | O(1) | O(1) |
+| LFU | `LFUShelves` per namespace: shelves by read count | O(1) | O(1) amortized |
+| TTL | `heapq` list of `(expires_at, key)` per namespace | O(log n) on SET/EXPIRE | O(log n) amortized |
+
+**LRU:** the namespace's dictionary is an `OrderedDict`. Every successful GET
+calls `move_to_end(key)`, and a new or overwritten key is inserted at the end.
+So the first key is always the one read longest ago: `next(iter(...))`. This is
+the classic hash map + doubly linked list, which `OrderedDict` already is.
+
+**LFU:** `LFUShelves` keeps `shelves`, a dict of read count → an `OrderedDict`
+of the keys with that count, plus `min_count`, the lowest shelf that may have
+keys.
+- PUT → `add`: the key goes on shelf 0, and `min_count` becomes 0.
+- GET → `touch`: the key moves from shelf `n` to shelf `n + 1`. If shelf `n`
+  became empty and it was `min_count`, `min_count` goes up by 1.
+- DELETE, expiry, cleanup, overwrite → `remove`: the key leaves its shelf.
+- Eviction → `pop_last`: start at `min_count`, go up past empty shelves, take
+  the first key there. A tie goes to the key that reached that shelf first.
+
+`remove` doesn't update `min_count`, because it can't know where the next
+occupied shelf is without searching. `pop_last` fixes it lazily, at eviction
+time, only passing shelves that are empty.
+
+**TTL:** a min-heap per namespace (`namespace_heap`) of `(expires_at, key)`,
+so the key that expires soonest is always at the front. A pair is pushed on SET
+with a TTL and on EXPIRE. Nothing is removed from the heap on DELETE or on a TTL
+change. Instead, eviction pops pairs until it finds a valid one: the key is
+still in the cache **and** its current `expires_at` equals the pair's time.
+Old pairs are skipped and dropped (lazy deletion). Keys without a TTL never
+enter the heap; if no valid pair is left, the first key in the namespace (the
+least recently read) is evicted.
+
+**Testing:** one shared scenario (`fill_three_keys`) where each policy has a
+different correct victim (LRU → `a`, LFU → `b`, TTL → `c`), so a policy that
+behaves like another one fails. Two more tests cover what the fast structures
+added: TTL skips deleted and updated keys, and LFU still works after a DELETE.
+Both were checked to fail when the skip / `remove` logic is broken.
+
+**Known limitations:**
+- All three structures are updated on every request, whatever the policy. Only
+  the active policy's structure needs it.
+- The TTL heap only shrinks when eviction pops from it, so with many DELETEs or
+  EXPIREs it keeps old pairs. It could be rebuilt when old pairs pass half of it.
+- LFU: a new key starts at 0 reads, so it is the first candidate for eviction,
+  even if it would be read a lot. There is no time decay yet: a key read 1,000
+  times last week stays ahead of a key read 10 times today.
+- EXISTS, TTL and EXPIRE go through `get_cache`, so they count as reads for LRU
+  and LFU.
 
 ---
 

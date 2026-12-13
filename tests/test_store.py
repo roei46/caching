@@ -270,3 +270,47 @@ def test_ttl_policy_evicts_soonest_to_expire(monkeypatch: pytest.MonkeyPatch) ->
     fill_three_keys(store, monkeypatch)
 
     assert sorted(store.cache["users"]) == ["a", "b", "d"]
+
+
+def test_ttl_policy_skips_deleted_and_updated_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    store = CacheStore(max_memory_bytes=170, policy=EvictionPolicy.TTL)
+    store.put_cache(
+        namespace="users", key="a", item=PutRequest(value="x", ttl_seconds=10)
+    )
+    store.put_cache(
+        namespace="users", key="b", item=PutRequest(value="x", ttl_seconds=20)
+    )
+    store.put_cache(
+        namespace="users", key="c", item=PutRequest(value="x", ttl_seconds=30)
+    )
+
+    store.update_ttl(namespace="users", key="a", ttl=100)
+    store.delete_cache(namespace="users", key="b")
+
+    store.put_cache(namespace="users", key="d", item=PutRequest(value="x"))
+    store.put_cache(namespace="users", key="e", item=PutRequest(value="x"))
+
+    assert sorted(store.cache["users"]) == ["a", "d", "e"]
+
+
+def test_lfu_works_after_delete() -> None:
+    store = CacheStore(max_memory_bytes=170, policy=EvictionPolicy.LFU)
+    for key in ["a", "b", "c"]:
+        store.put_cache(namespace="users", key=key, item=PutRequest(value="x"))
+
+    store.get_cache(namespace="users", key="b")
+    for _ in range(2):
+        store.get_cache(namespace="users", key="c")
+
+    store.delete_cache(namespace="users", key="a")
+
+    store.put_cache(namespace="users", key="d", item=PutRequest(value="x"))
+    for _ in range(3):
+        store.get_cache(namespace="users", key="d")
+
+    store.put_cache(namespace="users", key="e", item=PutRequest(value="x"))
+
+    assert sorted(store.cache["users"]) == ["c", "d", "e"]
