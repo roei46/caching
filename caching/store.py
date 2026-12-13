@@ -4,7 +4,13 @@ import time
 from collections import OrderedDict
 from typing import Any
 
-from caching.schemas import CacheEntry, EvictionPolicy, PutRequest
+from caching.schemas import (
+    CacheEntry,
+    EvictionPolicy,
+    NamespaceConfig,
+    NamespaceStats,
+    PutRequest,
+)
 
 ENTRY_OVERHEAD_BYTES = 50
 
@@ -46,9 +52,70 @@ class CacheStore:
         self.cache: dict[str, OrderedDict[str, CacheEntry]] = {}
         self.memory_used: dict[str, int] = {}
         self.namespace_shelf: dict[str, LFUShelves] = {}
-        self.max_memory_bytes = max_memory_bytes
-        self.eviction_policy = policy
         self.namespace_heap: dict[str, list[tuple[float, str]]] = {}
+        self.namespaces: dict[str, NamespaceConfig] = {}
+        self.stats: dict[str, NamespaceStats] = {}
+
+    def flush_namespace(self, namespace: str) -> bool:
+        if namespace not in self.namespaces:
+            return False
+
+        self.namespace_shelf.pop(namespace, None)
+        self.namespace_heap.pop(namespace, None)
+        self.memory_used.pop(namespace, None)
+        self.cache.pop(namespace, None)
+
+        return True
+
+    def delete_namespace(self, namespace: str) -> bool:
+        if namespace not in self.namespaces:
+            return False
+
+        self.namespaces.pop(namespace, None)
+        self.namespace_shelf.pop(namespace, None)
+        self.stats.pop(namespace, None)
+        self.namespace_heap.pop(namespace, None)
+        self.memory_used.pop(namespace, None)
+        self.cache.pop(namespace, None)
+
+        return True
+
+    def list_namespaces(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+
+        for item in self.namespaces:
+            result[item] = self.get_stats(item)
+
+        return result
+
+    def get_stats(self, namespace: str) -> dict[str, Any] | None:
+        if namespace not in self.namespaces:
+            return None
+
+        stats = self.stats[namespace]
+        total = stats.hit_count + stats.miss_count
+        hit_rate = stats.hit_count / total if total > 0 else 0.0
+
+        return {
+            "keys": len(self.cache.get(namespace, {})),
+            "memory_bytes": self.memory_used.get(namespace, 0),
+            "memory_limit_bytes": self.namespaces[namespace].max_memory_bytes,
+            "hit_count": stats.hit_count,
+            "miss_count": stats.miss_count,
+            "hit_rate": hit_rate,
+            "evictions": {
+                "ttl_expired": stats.ttl_expired,
+                "memory_pressure": stats.memory_pressure,
+            },
+        }
+
+    def create_namespace(self, namespace: str, config: NamespaceConfig) -> bool:
+        if namespace in self.namespaces:
+            return False
+        else:
+            self.namespaces[namespace] = config
+            self.stats[namespace] = NamespaceStats()
+            return True
 
     def ttl(self, namespace: str, namespace_data: dict[str, CacheEntry]) -> str:
         while self.namespace_heap.get(namespace, []):
@@ -71,9 +138,15 @@ class CacheStore:
         size_needed: int,
     ) -> None:
         namespace_data = self.cache.get(namespace, OrderedDict())
+        namespace_config = self.namespaces[namespace]
 
-        while self.max_memory_bytes < self.memory_used.get(namespace, 0) + size_needed:
-            match self.eviction_policy:
+        while namespace_config.max_memory_bytes < self.memory_used.get(
+            namespace, 0
+        ) + size_needed or (
+            namespace_config.max_keys is not None
+            and namespace_config.max_keys <= len(namespace_data)
+        ):
+            match namespace_config.eviction_policy:
                 case EvictionPolicy.LRU:
                     oldest_key = self.lru(namespace_data)
                 case EvictionPolicy.LFU:
@@ -87,6 +160,7 @@ class CacheStore:
             if entry:
                 self.memory_used[namespace] -= entry.size
 
+            self.stats[namespace].memory_pressure += 1
             del namespace_data[oldest_key]
 
     def update_ttl(self, namespace: str, key: str, ttl: float) -> bool:
@@ -122,12 +196,17 @@ class CacheStore:
     def put_cache(
         self, namespace: str, key: str, item: PutRequest
     ) -> dict[str, Any] | None:
+        namespace_config = self.namespaces[namespace]
+
         expires_at = None
         if item.ttl_seconds is not None:
             expires_at = time.time() + item.ttl_seconds
 
+        elif namespace_config.default_ttl_seconds is not None:
+            expires_at = time.time() + namespace_config.default_ttl_seconds
+
         size_entry = self.entry_size(key=key, value=item.value)
-        if size_entry > self.max_memory_bytes:
+        if size_entry > namespace_config.max_memory_bytes:
             return None
 
         namespace_data = self.cache.get(namespace, OrderedDict())
@@ -161,6 +240,8 @@ class CacheStore:
     def get_cache(self, namespace: str, key: str) -> dict[str, Any] | None:
         namespace_data = self.cache.get(namespace)
         if namespace_data is None or key not in namespace_data:
+            if namespace in self.stats:
+                self.stats[namespace].miss_count += 1
             return None
 
         entry = namespace_data[key]
@@ -170,6 +251,8 @@ class CacheStore:
             )
             del namespace_data[key]
             self.memory_used[namespace] -= entry.size
+            self.stats[namespace].miss_count += 1
+            self.stats[namespace].ttl_expired += 1
             return None
 
         self.namespace_shelf.setdefault(namespace, LFUShelves()).touch(
@@ -178,6 +261,8 @@ class CacheStore:
         entry.last_accessed = time.time()
         entry.access_count += 1
         namespace_data.move_to_end(key)
+        self.stats[namespace].hit_count += 1
+
         if entry.expires_at is not None:
             return {
                 "value": entry.value,
@@ -206,6 +291,7 @@ class CacheStore:
         for namespace, keys in list(self.cache.items()):
             for key, entry in list(keys.items()):
                 if entry.expires_at is not None and entry.expires_at <= time.time():
+                    self.stats[namespace].ttl_expired += 1
                     self.memory_used[namespace] -= entry.size
                     self.namespace_shelf.setdefault(namespace, LFUShelves()).remove(
                         key, entry.access_count

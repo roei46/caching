@@ -2,12 +2,27 @@ import time
 
 import pytest
 
-from caching.schemas import EvictionPolicy, PutRequest
+from caching.schemas import EvictionPolicy, NamespaceConfig, PutRequest
 from caching.store import CacheStore
 
 
-def test_get_returns_value_after_put() -> None:
+def make_store(
+    max_memory_bytes: int = 1_000_000, policy: EvictionPolicy = EvictionPolicy.LRU
+) -> CacheStore:
+    """A store with "users" and "products" already created, same settings."""
     store = CacheStore()
+    for namespace in ["users", "products"]:
+        store.create_namespace(
+            namespace=namespace,
+            config=NamespaceConfig(
+                eviction_policy=policy, max_memory_bytes=max_memory_bytes
+            ),
+        )
+    return store
+
+
+def test_get_returns_value_after_put() -> None:
+    store = make_store()
 
     store.put_cache(
         namespace="users", key="42", item=PutRequest(value={"name": "Roei"})
@@ -20,7 +35,7 @@ def test_get_returns_value_after_put() -> None:
 
 
 def test_delete_none() -> None:
-    store = CacheStore()
+    store = make_store()
 
     store.put_cache(
         namespace="users", key="42", item=PutRequest(value={"name": "Roei"})
@@ -31,7 +46,7 @@ def test_delete_none() -> None:
 
 
 def test_namespace_isolation() -> None:
-    store = CacheStore()
+    store = make_store()
 
     store.put_cache(
         namespace="users", key="42", item=PutRequest(value={"name": "Roei"})
@@ -62,7 +77,7 @@ def test_namespace_isolation() -> None:
 
 
 def test_get_returns_None() -> None:
-    store = CacheStore()
+    store = make_store()
 
     store.put_cache(
         namespace="users", key="42", item=PutRequest(value={"name": "Roei"})
@@ -72,7 +87,7 @@ def test_get_returns_None() -> None:
 
 
 def test_key_with_ttl_expires(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = CacheStore()
+    store = make_store()
     monkeypatch.setattr(time, "time", lambda: 1000.0)
 
     store.put_cache(
@@ -92,7 +107,7 @@ def test_key_with_ttl_expires(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_key_without_ttl_never_expires(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = CacheStore()
+    store = make_store()
     monkeypatch.setattr(time, "time", lambda: 1000.0)
 
     store.put_cache(
@@ -107,7 +122,7 @@ def test_key_without_ttl_never_expires(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_ttl_left(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = CacheStore()
+    store = make_store()
     monkeypatch.setattr(time, "time", lambda: 1000.0)
 
     store.put_cache(
@@ -122,7 +137,7 @@ def test_ttl_left(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_update_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = CacheStore()
+    store = make_store()
     monkeypatch.setattr(time, "time", lambda: 1000.0)
 
     store.put_cache(
@@ -136,7 +151,7 @@ def test_update_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_is_exist_false_after_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = CacheStore()
+    store = make_store()
     monkeypatch.setattr(time, "time", lambda: 1000.0)
 
     store.put_cache(
@@ -151,7 +166,7 @@ def test_is_exist_false_after_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_clean_cache_removes_only_expired(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = CacheStore()
+    store = make_store()
     monkeypatch.setattr(time, "time", lambda: 1000.0)
 
     store.put_cache(
@@ -169,7 +184,7 @@ def test_clean_cache_removes_only_expired(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_eviction_removes_oldest_when_full() -> None:
-    store = CacheStore(max_memory_bytes=150)
+    store = make_store(max_memory_bytes=150)
 
     store.put_cache(namespace="users", key="a", item=PutRequest(value="x"))
     store.put_cache(namespace="users", key="b", item=PutRequest(value="x"))
@@ -180,7 +195,7 @@ def test_eviction_removes_oldest_when_full() -> None:
 
 
 def test_update_does_not_evict_other_keys() -> None:
-    store = CacheStore(max_memory_bytes=110)
+    store = make_store(max_memory_bytes=110)
 
     store.put_cache(namespace="users", key="a", item=PutRequest(value="x"))
     store.put_cache(namespace="users", key="b", item=PutRequest(value="x"))
@@ -193,7 +208,7 @@ def test_update_does_not_evict_other_keys() -> None:
 def test_memory_goes_down_on_delete_and_expiry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    store = CacheStore()
+    store = make_store()
     monkeypatch.setattr(time, "time", lambda: 1000.0)
 
     store.put_cache(namespace="users", key="a", item=PutRequest(value="x"))
@@ -211,7 +226,7 @@ def test_memory_goes_down_on_delete_and_expiry(
 
 
 def test_entry_bigger_than_limit_is_rejected() -> None:
-    store = CacheStore(max_memory_bytes=100)
+    store = make_store(max_memory_bytes=100)
     store.put_cache(namespace="users", key="a", item=PutRequest(value="x"))
 
     result = store.put_cache(
@@ -252,21 +267,21 @@ def fill_three_keys(store: CacheStore, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_lru_evicts_least_recently_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = CacheStore(max_memory_bytes=170, policy=EvictionPolicy.LRU)
+    store = make_store(max_memory_bytes=170, policy=EvictionPolicy.LRU)
     fill_three_keys(store, monkeypatch)
 
     assert sorted(store.cache["users"]) == ["b", "c", "d"]
 
 
 def test_lfu_evicts_least_frequently_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = CacheStore(max_memory_bytes=170, policy=EvictionPolicy.LFU)
+    store = make_store(max_memory_bytes=170, policy=EvictionPolicy.LFU)
     fill_three_keys(store, monkeypatch)
 
     assert sorted(store.cache["users"]) == ["a", "c", "d"]
 
 
 def test_ttl_policy_evicts_soonest_to_expire(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = CacheStore(max_memory_bytes=170, policy=EvictionPolicy.TTL)
+    store = make_store(max_memory_bytes=170, policy=EvictionPolicy.TTL)
     fill_three_keys(store, monkeypatch)
 
     assert sorted(store.cache["users"]) == ["a", "b", "d"]
@@ -276,7 +291,7 @@ def test_ttl_policy_skips_deleted_and_updated_keys(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(time, "time", lambda: 1000.0)
-    store = CacheStore(max_memory_bytes=170, policy=EvictionPolicy.TTL)
+    store = make_store(max_memory_bytes=170, policy=EvictionPolicy.TTL)
     store.put_cache(
         namespace="users", key="a", item=PutRequest(value="x", ttl_seconds=10)
     )
@@ -297,7 +312,7 @@ def test_ttl_policy_skips_deleted_and_updated_keys(
 
 
 def test_lfu_works_after_delete() -> None:
-    store = CacheStore(max_memory_bytes=170, policy=EvictionPolicy.LFU)
+    store = make_store(max_memory_bytes=170, policy=EvictionPolicy.LFU)
     for key in ["a", "b", "c"]:
         store.put_cache(namespace="users", key=key, item=PutRequest(value="x"))
 
@@ -314,3 +329,88 @@ def test_lfu_works_after_delete() -> None:
     store.put_cache(namespace="users", key="e", item=PutRequest(value="x"))
 
     assert sorted(store.cache["users"]) == ["c", "d", "e"]
+
+
+def test_stats_accuracy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    store = make_store(max_memory_bytes=110)
+    store.put_cache(
+        namespace="users", key="a", item=PutRequest(value="x", ttl_seconds=100)
+    )
+    store.put_cache(namespace="users", key="b", item=PutRequest(value="x"))
+
+    store.get_cache(namespace="users", key="a")
+    store.get_cache(namespace="users", key="a")
+    store.get_cache(namespace="users", key="never_saved")
+
+    store.put_cache(namespace="users", key="c", item=PutRequest(value="x"))
+
+    monkeypatch.setattr(time, "time", lambda: 1200.0)
+    store.get_cache(namespace="users", key="a")
+
+    assert store.get_stats("users") == {
+        "keys": 1,
+        "memory_bytes": 54,
+        "memory_limit_bytes": 110,
+        "hit_count": 2,
+        "miss_count": 2,
+        "hit_rate": 0.5,
+        "evictions": {"ttl_expired": 1, "memory_pressure": 1},
+    }
+
+
+def test_each_namespace_uses_its_own_settings() -> None:
+    store = CacheStore()
+    store.create_namespace(
+        namespace="users",
+        config=NamespaceConfig(
+            eviction_policy=EvictionPolicy.LRU, max_memory_bytes=110
+        ),
+    )
+    store.create_namespace(
+        namespace="products",
+        config=NamespaceConfig(
+            eviction_policy=EvictionPolicy.LFU, max_memory_bytes=170
+        ),
+    )
+
+    # users: room for 2 keys, LRU
+    store.put_cache(namespace="users", key="a", item=PutRequest(value="x"))
+    store.put_cache(namespace="users", key="b", item=PutRequest(value="x"))
+    store.get_cache(namespace="users", key="a")
+    store.put_cache(namespace="users", key="c", item=PutRequest(value="x"))
+
+    # products: room for 3 keys, LFU
+    for key in ["x", "y", "z"]:
+        store.put_cache(namespace="products", key=key, item=PutRequest(value="x"))
+    store.get_cache(namespace="products", key="z")
+    store.get_cache(namespace="products", key="z")
+    store.get_cache(namespace="products", key="y")
+    store.get_cache(namespace="products", key="x")
+    store.put_cache(namespace="products", key="w", item=PutRequest(value="x"))
+
+    assert sorted(store.cache["users"]) == ["a", "c"]
+    assert sorted(store.cache["products"]) == ["w", "x", "z"]
+
+
+def test_default_ttl_and_max_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(time, "time", lambda: 1000.0)
+    store = CacheStore()
+    store.create_namespace(
+        namespace="sessions", config=NamespaceConfig(default_ttl_seconds=300)
+    )
+    store.create_namespace(namespace="users", config=NamespaceConfig(max_keys=2))
+
+    # default TTL: used only when the client sends no ttl_seconds
+    store.put_cache(namespace="sessions", key="s1", item=PutRequest(value="x"))
+    store.put_cache(
+        namespace="sessions", key="s2", item=PutRequest(value="x", ttl_seconds=60)
+    )
+    assert store.ttl_left(namespace="sessions", key="s1") == 300
+    assert store.ttl_left(namespace="sessions", key="s2") == 60
+
+    # max_keys: a 3rd key evicts one, even with plenty of memory
+    for key in ["a", "b", "c"]:
+        store.put_cache(namespace="users", key=key, item=PutRequest(value="x"))
+    assert sorted(store.cache["users"]) == ["b", "c"]
+    assert store.ttl_left(namespace="users", key="b") == -1

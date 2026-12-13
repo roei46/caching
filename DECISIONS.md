@@ -78,19 +78,16 @@ version.
 `put_cache` returns `None` and the API answers 413. Otherwise eviction would
 empty the namespace and still not fit.
 
-**Limit:** one `max_memory_bytes` per `CacheStore` for now (default 1,000,000),
-applied to each namespace. Per-namespace limits come with namespace
-configuration.
+**Limit:** each namespace has its own `max_memory_bytes` in its config
+(default 1,000,000). See "Namespaces and Stats" below.
 
-**Side effect:** an overwritten key is removed and re-inserted, so for FIFO it
-moves to the newest position.
+**Side effect:** an overwritten key is removed and re-inserted, so it moves to
+the newest position (for LRU it counts as recently used).
 
 **Known limitations:**
 - The size is an estimate, not the real RAM used.
 - `json.dumps` runs on every SET, so measuring costs time proportional to the
   value's size.
-- No `max_keys` limit yet.
-- FIFO ignores how often or how recently a key is used (LRU/LFU later).
 
 ---
 
@@ -141,10 +138,9 @@ running app with a shortened sleep.
 
 ## 3. Data Structures for Eviction
 
-**Policies:** LRU, LFU and TTL, as an `EvictionPolicy` enum. The policy is chosen
-once when the store is created (`CacheStore(policy=...)`, default LFU), not per
-request. In milestone 5 it moves to the namespace config, so each namespace can
-have its own.
+**Policies:** LRU, LFU and TTL, as an `EvictionPolicy` enum. The policy is part
+of the namespace config, chosen once when the namespace is created (default
+LRU), not per request. Each namespace can have a different one.
 
 **Where it plugs in:** `put_cache` calls `evict_until_fits`, which removes keys
 while the new entry doesn't fit. Inside the loop, a `match` on the policy picks
@@ -205,6 +201,76 @@ Both were checked to fail when the skip / `remove` logic is broken.
   times last week stays ahead of a key read 10 times today.
 - EXISTS, TTL and EXPIRE go through `get_cache`, so they count as reads for LRU
   and LFU.
+
+---
+
+## Namespaces and Stats (Milestone 5)
+
+**A namespace must be created before use.** `POST /namespaces/{namespace}` with
+a config body → 201, or 409 if it already exists. A PUT to a namespace that was
+never created returns 404. The PDF doesn't say either way; we chose this so a
+typo like `usres` doesn't silently create a namespace with no settings. GET,
+DELETE, EXISTS, TTL and EXPIRE on such a namespace already return 404, because
+nothing is stored there.
+
+**Config (`NamespaceConfig`), all fields optional:**
+
+| Field | Default | Used in |
+|---|---|---|
+| `eviction_policy` | `LRU` | the `match` in `evict_until_fits` |
+| `max_memory_bytes` | `1_000_000` | the size check in `put_cache` and the eviction loop |
+| `max_keys` | `None` (no limit) | the eviction loop |
+| `default_ttl_seconds` | `None` (never expires) | `put_cache`, only when the client sends no `ttl_seconds` |
+
+**Where per-namespace data lives:** one dictionary per kind of data, all keyed
+by namespace name: `namespaces` (config), `stats` (counters), `cache` (keys),
+`memory_used`, `namespace_shelf` (LFU) and `namespace_heap` (TTL). `cache`
+stays only for keys and values, so settings never mix with data.
+
+**`max_keys`:** reaching the limit evicts a key by the namespace's policy, the
+same way as the memory limit, instead of rejecting the PUT. A cache should make
+room for new data. The PDF only lists the field, without the behavior.
+
+**Stats:** `NamespaceStats` holds 4 counters per namespace, created with the
+namespace:
+- `hit_count` / `miss_count`: in `get_cache`. Found → hit. Missing or expired →
+  miss.
+- `ttl_expired`: an expired key removed, on read or by the background sweep.
+- `memory_pressure`: a key removed by `evict_until_fits`.
+
+`GET /namespaces/{namespace}/stats` returns the PDF's format. `keys`,
+`memory_bytes` and `memory_limit_bytes` come from data that already exists.
+`hit_rate` = hits ÷ (hits + misses), and `0.0` when there were no reads yet, to
+avoid dividing by zero. `GET /namespaces` returns
+`{"namespaces": {name: stats}}`.
+
+**Delete and flush:**
+- `DELETE /namespaces/{namespace}` → 204: removes the namespace from all six
+  dictionaries. It uses `.pop(namespace, None)`, because a namespace that never
+  had a PUT isn't in `cache`, `memory_used`, `namespace_shelf` or
+  `namespace_heap` yet.
+- `POST /namespaces/{namespace}/flush` → 204: removes only the keys (`cache`,
+  `memory_used`, `namespace_shelf`, `namespace_heap`). The config and the
+  counters stay: flush clears data, and the counters are the namespace's
+  history.
+- Both return 404 for a namespace that doesn't exist.
+
+**Testing:** stats accuracy (every counter and `hit_rate` in one scenario),
+two namespaces with different limits and policies in the same store, default
+TTL and `max_keys`, and the namespace calls over HTTP (201/409, PUT → 404,
+flush, delete). The store tests use a `make_store` helper that creates the
+namespaces first.
+
+**Known limitations:**
+- The PDF's "last reset time" isn't implemented, and there is no endpoint to
+  reset the counters.
+- A namespace's config can't be changed after it's created.
+- Evictions because of `max_keys` are counted as `memory_pressure`; there is no
+  separate reason for them.
+- EXISTS, TTL and EXPIRE go through `get_cache`, so they count as hits and
+  misses too.
+- Config values aren't validated: a negative `max_memory_bytes` or
+  `default_ttl_seconds` is accepted.
 
 ---
 

@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException
 
-from caching.schemas import PutRequest
+from caching.schemas import NamespaceConfig, PutRequest
 from caching.store import CacheStore
 
 store = CacheStore()
@@ -17,6 +17,50 @@ async def lifespan() -> AsyncIterator[None]:
 
 
 app = FastAPI(dependencies=[Depends(lifespan, scope="lifespan")])
+
+
+@app.post("/namespaces/{namespace}/flush", status_code=204)
+def flush_namespace(namespace: str) -> None:
+    value = store.flush_namespace(namespace=namespace)
+    if not value:
+        raise HTTPException(status_code=404, detail="namespace not found")
+
+    return None
+
+
+@app.delete("/namespaces/{namespace}", status_code=204)
+def delete_namespace(namespace: str) -> None:
+    value = store.delete_namespace(namespace=namespace)
+    if not value:
+        raise HTTPException(status_code=404, detail="namespace not found")
+
+    return None
+
+
+@app.get("/namespaces", status_code=200)
+def get_all_namespace() -> dict[str, Any]:
+    value = store.list_namespaces()
+
+    return {"namespaces": value}
+
+
+@app.post("/namespaces/{namespace}", status_code=201)
+def create_namespace(namespace: str, item: NamespaceConfig) -> dict[str, Any]:
+    value = store.create_namespace(namespace=namespace, config=item)
+    if not value:
+        raise HTTPException(status_code=409, detail="namespace already exists")
+
+    return {"created": True}
+
+
+@app.get("/namespaces/{namespace}/stats", status_code=200)
+def get_namespace(namespace: str) -> dict[str, Any]:
+
+    value = store.get_stats(namespace=namespace)
+    if not value:
+        raise HTTPException(status_code=404, detail="namespace not found")
+
+    return value
 
 
 @app.post("/cache/{namespace}/{key}/expire", status_code=200)
@@ -47,6 +91,10 @@ def is_exist(namespace: str, key: str) -> dict[str, Any]:
 
 @app.put("/cache/{namespace}/{key}", status_code=201)
 def put_cache(namespace: str, key: str, item: PutRequest) -> dict[str, Any]:
+
+    if namespace not in store.namespaces:
+        raise HTTPException(status_code=404, detail="namespace not found")
+
     value = store.put_cache(namespace=namespace, key=key, item=item)
 
     if value is None:
