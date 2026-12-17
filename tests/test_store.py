@@ -1,3 +1,6 @@
+import random
+import sys
+import threading
 import time
 
 import pytest
@@ -31,6 +34,7 @@ def test_get_returns_value_after_put() -> None:
     assert store.get_cache(namespace="users", key="42") == {
         "value": {"name": "Roei"},
         "ttl_remaining": None,
+        "refresh": False,
     }
 
 
@@ -61,11 +65,13 @@ def test_namespace_isolation() -> None:
     assert store.get_cache(namespace="users", key="42") == {
         "value": {"name": "Roei"},
         "ttl_remaining": None,
+        "refresh": False,
     }
 
     assert store.get_cache(namespace="products", key="42") == {
         "value": {"name": "Roony"},
         "ttl_remaining": None,
+        "refresh": False,
     }
 
     store.delete_cache(namespace="users", key="42")
@@ -73,6 +79,7 @@ def test_namespace_isolation() -> None:
     assert store.get_cache(namespace="products", key="42") == {
         "value": {"name": "Roony"},
         "ttl_remaining": None,
+        "refresh": False,
     }
 
 
@@ -100,6 +107,7 @@ def test_key_with_ttl_expires(monkeypatch: pytest.MonkeyPatch) -> None:
     assert store.get_cache(namespace="users", key="42") == {
         "value": {"name": "Roei"},
         "ttl_remaining": 100.0,
+        "refresh": False,
     }
 
     monkeypatch.setattr(time, "time", lambda: 1400.0)
@@ -118,6 +126,7 @@ def test_key_without_ttl_never_expires(monkeypatch: pytest.MonkeyPatch) -> None:
     assert store.get_cache(namespace="users", key="42") == {
         "value": {"name": "Roei"},
         "ttl_remaining": None,
+        "refresh": False,
     }
 
 
@@ -414,3 +423,164 @@ def test_default_ttl_and_max_keys(monkeypatch: pytest.MonkeyPatch) -> None:
         store.put_cache(namespace="users", key=key, item=PutRequest(value="x"))
     assert sorted(store.cache["users"]) == ["b", "c"]
     assert store.ttl_left(namespace="users", key="b") == -1
+
+
+def test_refresh_ahead_flags_only_one_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = make_store()  # default refresh_threshold = 0.2
+    now = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    store.put_cache(
+        namespace="users", key="a", item=PutRequest(value="x", ttl_seconds=100)
+    )
+
+    # 50 seconds left out of 100: not close to expiring yet
+    now[0] = 1050.0
+    assert store.get_cache(namespace="users", key="a") == {
+        "value": "x",
+        "ttl_remaining": 50.0,
+        "refresh": False,
+    }
+
+    # 15 left (< 20): the first reader is told to refresh, the second isn't
+    now[0] = 1085.0
+    assert store.get_cache(namespace="users", key="a")["refresh"] is True  # type: ignore[index]
+    now[0] = 1086.0
+    assert store.get_cache(namespace="users", key="a")["refresh"] is False  # type: ignore[index]
+
+    # EXPIRE gives the key new time, so it can be flagged again later
+    store.update_ttl(namespace="users", key="a", ttl=100)  # expires at 1186
+    now[0] = 1170.0
+    assert store.get_cache(namespace="users", key="a")["refresh"] is True  # type: ignore[index]
+
+
+def test_mset_keeps_its_own_keys_and_is_all_or_nothing() -> None:
+    # every 1-letter key with value "x" takes 54 bytes: 3 keys = 162 out of 220
+    store = make_store(max_memory_bytes=220, policy=EvictionPolicy.LFU)
+    for key in ["p", "q", "r"]:
+        store.put_cache(namespace="users", key=key, item=PutRequest(value="x"))
+        store.get_cache(namespace="users", key=key)
+        store.get_cache(namespace="users", key=key)
+
+    # 2 new keys need 108 bytes: one old key must go. With PUT after PUT,
+    # "b" would evict "a" (0 reads). MSET evicts once for the whole batch.
+    assert store.set_many(
+        "users", {"a": PutRequest(value="x"), "b": PutRequest(value="x")}
+    )
+    assert "a" in store.cache["users"]
+    assert "b" in store.cache["users"]
+    assert len(store.cache["users"]) == 4
+
+    # a batch bigger than the limit changes nothing
+    keys_before = list(store.cache["users"])
+    memory_before = store.memory_used["users"]
+    assert not store.set_many(
+        "users", {"c": PutRequest(value="x"), "d": PutRequest(value="z" * 300)}
+    )
+    assert list(store.cache["users"]) == keys_before
+    assert store.memory_used["users"] == memory_before
+
+
+def test_mget_and_mdelete() -> None:
+    store = make_store()
+    store.put_cache(namespace="users", key="a", item=PutRequest(value="x"))
+    store.put_cache(namespace="users", key="b", item=PutRequest(value="y"))
+
+    assert store.get_many("users", ["a", "missing"]) == {
+        "a": {"value": "x", "found": True},
+        "missing": {"value": None, "found": False},
+    }
+    assert store.stats["users"].hit_count == 1
+    assert store.stats["users"].miss_count == 1
+
+    assert store.delete_many("users", ["a", "missing"]) == 1
+    assert not store.is_exist(namespace="users", key="a")
+    assert store.is_exist(namespace="users", key="b")
+
+
+def test_keys_pattern_and_pagination() -> None:
+    store = make_store()
+    for key in ["user:3", "order:7", "user:1", "user:2"]:
+        store.put_cache(namespace="users", key=key, item=PutRequest(value="x"))
+
+    assert store.get_keys(namespace="users") == {
+        "keys": ["order:7", "user:1", "user:2", "user:3"],
+        "total": 4,
+    }
+    first = store.get_keys(namespace="users", pattern="user:*", limit=2, offset=0)
+    assert first == {"keys": ["user:1", "user:2"], "total": 3}
+    second = store.get_keys(namespace="users", pattern="user:*", limit=2, offset=2)
+    assert second == {"keys": ["user:3"], "total": 3}
+
+    # a read moves the key for LRU, but the pages stay the same (sorted)
+    store.get_cache(namespace="users", key="user:1")
+    assert store.get_keys(namespace="users", pattern="user:*", limit=2) == first
+
+
+def test_get_or_set() -> None:
+    store = make_store(max_memory_bytes=200)
+
+    # missing: stores the value it got
+    assert store.get_or_set("users", "a", PutRequest(value="first")) == {
+        "value": "first",
+        "from_cache": False,
+    }
+    # exists: returns the stored value and doesn't overwrite it
+    assert store.get_or_set("users", "a", PutRequest(value="second")) == {
+        "value": "first",
+        "from_cache": True,
+    }
+    assert store.get_cache(namespace="users", key="a")["value"] == "first"  # type: ignore[index]
+
+    # missing and too large: nothing stored
+    assert store.get_or_set("users", "b", PutRequest(value="z" * 300)) is None
+    assert not store.is_exist(namespace="users", key="b")
+
+
+def test_concurrent_requests_keep_memory_correct() -> None:
+    """Many threads change the same namespace at once. Without the lock,
+    memory_used drifts from the real total, or a thread crashes."""
+    store = make_store(max_memory_bytes=3000, policy=EvictionPolicy.LFU)
+    errors: list[Exception] = []
+
+    def work(seed: int) -> None:
+        rand = random.Random(seed)
+        try:
+            for _ in range(500):
+                key = f"k{rand.randint(0, 100)}"
+                action = rand.random()
+                if action < 0.4:
+                    value = "x" * rand.randint(1, 30)
+                    store.put_cache(
+                        namespace="users", key=key, item=PutRequest(value=value)
+                    )
+                elif action < 0.7:
+                    store.get_cache(namespace="users", key=key)
+                elif action < 0.85:
+                    store.delete_cache(namespace="users", key=key)
+                else:
+                    store.set_many(
+                        "users",
+                        {
+                            f"m{seed}a": PutRequest(value="y"),
+                            key: PutRequest(value="z"),
+                        },
+                    )
+        except Exception as error:  # noqa: BLE001 - collected and checked below
+            errors.append(error)
+
+    # switch threads very often, so a missing lock shows up on every run
+    old_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        threads = [threading.Thread(target=work, args=(seed,)) for seed in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    finally:
+        sys.setswitchinterval(old_interval)
+
+    assert errors == []
+    real_total = sum(entry.size for entry in store.cache["users"].values())
+    assert store.memory_used["users"] == real_total
+    assert real_total <= 3000

@@ -58,3 +58,59 @@ def test_namespace_calls_over_http() -> None:
         assert client.get("/namespaces/api_users/stats").status_code == 404
         assert client.delete("/namespaces/api_users").status_code == 404
         assert "api_users" not in client.get("/namespaces").json()["namespaces"]
+
+
+def test_bulk_keys_and_get_or_set_over_http() -> None:
+    with TestClient(app) as client:
+        client.post("/namespaces/api_bulk", json={"max_memory_bytes": 1000})
+
+        # MSET: 201, or 413 when the batch can't fit
+        response = client.post(
+            "/cache/api_bulk/_mset",
+            json={"items": {"user:1": {"value": "a"}, "user:2": {"value": "b"}}},
+        )
+        assert response.status_code == 201
+        assert response.json() == {"stored": True}
+        too_big = {"items": {"c": {"value": "z" * 2000}}}
+        assert client.post("/cache/api_bulk/_mset", json=too_big).status_code == 413
+
+        # MGET
+        response = client.post(
+            "/cache/api_bulk/_mget", json={"keys": ["user:1", "missing"]}
+        )
+        assert response.json()["results"] == {
+            "user:1": {"value": "a", "found": True},
+            "missing": {"value": None, "found": False},
+        }
+
+        # KEYS with pattern and paging in the query string
+        response = client.get(
+            "/namespaces/api_bulk/keys",
+            params={"pattern": "user:*", "limit": 1, "offset": 1},
+        )
+        assert response.json() == {"keys": ["user:2"], "total": 2}
+
+        # get-or-set: stores once, then returns the stored value
+        url = "/cache/api_bulk/new/get-or-set"
+        first = client.post(url, json={"value": "v1"}).json()
+        assert first == {"value": "v1", "from_cache": False}
+        second = client.post(url, json={"value": "v2"}).json()
+        assert second == {"value": "v1", "from_cache": True}
+
+        # MDELETE
+        response = client.post(
+            "/cache/api_bulk/_mdelete", json={"keys": ["user:1", "missing"]}
+        )
+        assert response.json() == {"deleted": 1}
+
+        # a namespace that was never created → 404 everywhere
+        assert (
+            client.post("/cache/api_nope/_mget", json={"keys": []}).status_code == 404
+        )
+        assert client.get("/namespaces/api_nope/keys").status_code == 404
+        assert (
+            client.post("/cache/api_nope/a/get-or-set", json={"value": "x"}).status_code
+            == 404
+        )
+
+        client.delete("/namespaces/api_bulk")

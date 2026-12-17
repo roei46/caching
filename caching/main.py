@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException
 
-from caching.schemas import NamespaceConfig, PutRequest
+from caching.schemas import KeysRequest, MSetRequest, NamespaceConfig, PutRequest
 from caching.store import CacheStore
 
 store = CacheStore()
@@ -17,6 +17,55 @@ async def lifespan() -> AsyncIterator[None]:
 
 
 app = FastAPI(dependencies=[Depends(lifespan, scope="lifespan")])
+
+
+@app.get("/namespaces/{namespace}/keys", status_code=200)
+def list_keys(
+    namespace: str, pattern: str = "*", limit: int = 100, offset: int = 0
+) -> dict[str, Any]:
+
+    if namespace not in store.namespaces:
+        raise HTTPException(status_code=404, detail="namespace not found")
+
+    value = store.get_keys(
+        namespace=namespace, pattern=pattern, limit=limit, offset=offset
+    )
+
+    return value
+
+
+@app.post("/cache/{namespace}/_mset", status_code=201)
+def put_keys(namespace: str, item: MSetRequest) -> dict[str, Any]:
+
+    if namespace not in store.namespaces:
+        raise HTTPException(status_code=404, detail="namespace not found")
+
+    value = store.set_many(namespace=namespace, items=item.items)
+
+    if not value:
+        raise HTTPException(status_code=413, detail="too large")
+
+    return {"stored": value}
+
+
+@app.post("/cache/{namespace}/_mdelete", status_code=200)
+def delete_keys(namespace: str, item: KeysRequest) -> dict[str, Any]:
+    if namespace not in store.namespaces:
+        raise HTTPException(status_code=404, detail="namespace not found")
+
+    value = store.delete_many(namespace=namespace, keys=item.keys)
+
+    return {"deleted": value}
+
+
+@app.post("/cache/{namespace}/_mget", status_code=200)
+def get_keys(namespace: str, item: KeysRequest) -> dict[str, Any]:
+    if namespace not in store.namespaces:
+        raise HTTPException(status_code=404, detail="namespace not found")
+
+    value = store.get_many(namespace=namespace, keys=item.keys)
+
+    return {"results": value}
 
 
 @app.post("/namespaces/{namespace}/flush", status_code=204)
@@ -59,6 +108,18 @@ def get_namespace(namespace: str) -> dict[str, Any]:
     value = store.get_stats(namespace=namespace)
     if not value:
         raise HTTPException(status_code=404, detail="namespace not found")
+
+    return value
+
+
+@app.post("/cache/{namespace}/{key}/get-or-set", status_code=200)
+def get_or_set(namespace: str, key: str, item: PutRequest) -> dict[str, Any]:
+    if namespace not in store.namespaces:
+        raise HTTPException(status_code=404, detail="namespace not found")
+
+    value = store.get_or_set(namespace=namespace, key=key, item=item)
+    if value is None:
+        raise HTTPException(status_code=413, detail="too large")
 
     return value
 

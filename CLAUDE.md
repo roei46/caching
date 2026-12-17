@@ -21,3 +21,22 @@
 11. If you're changing something you said before, say so: "Earlier I said X,
     that was wrong because Y."
 12. No promises like "from now on". Just follow the rules.
+
+# How to explain a new feature or step (always this order)
+
+1. **The goal:** in plain words, what we're trying to achieve and why. No code.
+   Stop and wait if I asked only for the goal.
+2. **What exists now:** in my code, what happens today (real names).
+3. **The full plan before starting:** every part that will be needed, in the
+   order to build it, including the route in `main.py` and any change to an
+   existing function. No surprises later.
+4. **One part at a time:** what it receives, what it returns, what it does,
+   with a small example using real values. In words, no code.
+5. **When something is wrong in my code:** what happens, step by step with
+   numbers, then the fix in words.
+
+Also:
+- Name things exactly: "delete from the cache", not "delete"; "two separate
+  loops", not "the loop moves".
+- If a step depends on something not built yet, say so before the step.
+- Check name conflicts (function names, routes) when planning, not after.

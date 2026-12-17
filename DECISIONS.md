@@ -131,8 +131,8 @@ running app with a shortened sleep.
 - `time.time()` is wall-clock time and can jump if the system clock is changed.
   `time.monotonic()` would be safer for durations.
 - `ttl_seconds` is not validated yet: 0 or negative values are accepted.
-- The sweep and the request handlers can touch the same dictionary at the same
-  time; there is no lock yet (see section 4).
+- The sweep holds the store's lock while it scans every key, so requests wait
+  for it (see section 4).
 
 ---
 
@@ -221,6 +221,7 @@ nothing is stored there.
 | `max_memory_bytes` | `1_000_000` | the size check in `put_cache` and the eviction loop |
 | `max_keys` | `None` (no limit) | the eviction loop |
 | `default_ttl_seconds` | `None` (never expires) | `put_cache`, only when the client sends no `ttl_seconds` |
+| `refresh_threshold` | `0.2` | refresh-ahead in `get_cache` (see Milestone 6) |
 
 **Where per-namespace data lives:** one dictionary per kind of data, all keyed
 by namespace name: `namespaces` (config), `stats` (counters), `cache` (keys),
@@ -274,9 +275,162 @@ namespaces first.
 
 ---
 
+## Bulk Operations, KEYS and Cache Patterns (Milestone 6)
+
+**URLs (the PDF gives none):**
+
+| Call | Request | Response |
+|---|---|---|
+| MSET | `POST /cache/{ns}/_mset`, body `{"items": {key: {"value", "ttl_seconds"}}}` | 201 `{"stored": true}`, 413 if the batch can't fit |
+| MGET | `POST /cache/{ns}/_mget`, body `{"keys": [...]}` | `{"results": {key: {"value", "found"}}}` |
+| MDELETE | `POST /cache/{ns}/_mdelete`, body `{"keys": [...]}` | `{"deleted": n}`, the number of keys that existed |
+| KEYS | `GET /namespaces/{ns}/keys?pattern=user:*&limit=100&offset=0` | `{"keys": [...], "total": n}` |
+| Get-or-set | `POST /cache/{ns}/{key}/get-or-set`, body like PUT | `{"value", "from_cache"}`, 413 if too large |
+
+All of them return 404 for a namespace that was never created.
+- MGET and MDELETE use POST with a body, not GET with the keys in the URL: a
+  long list of keys doesn't fit well in a URL. The `_` prefix marks an action
+  on the namespace, not a key (the same convention as Elasticsearch's `_mget`).
+- MGET returns `found` next to each value, because a stored value can be
+  `null`. Every key counts as a hit or a miss in the stats.
+
+**MSET is atomic, all or nothing.** `set_many` works in this order:
+1. Sum the sizes of all the new entries.
+2. If the total is bigger than `max_memory_bytes`, or there are more keys than
+   `max_keys`, return `False` (→ 413) before changing anything.
+3. Remove the old versions of keys in the batch that already exist.
+4. Evict once, for the whole batch (`evict_until_fits` with `size_needed` = the
+   total and `keys_needed` = the number of keys).
+5. Store every entry with `put_cache`. Each one already fits, so none of them
+   evicts.
+
+Why not a loop of PUTs: tested under LFU, a new key starts at 0 reads, so the
+second PUT of the batch evicted the first key of the same batch. A failure in
+the middle would also leave half the batch stored. Because the whole method
+runs under the store's lock, no other request can see half a batch.
+
+**KEYS:** the pattern is a glob, matched with `fnmatchcase` (`*` = any text,
+`?` = one character, case-sensitive), default `*`. Paging uses `limit` (default
+100) and `offset`. The matching names are **sorted** before the page is cut:
+the namespace's own order changes on every GET (LRU's `move_to_end`), so
+between page 1 and page 2 a read could move a key and the client would miss
+it. `total` tells the client when to stop. KEYS is under `/namespaces/...`
+because it lists a namespace, and `/cache/{ns}/{key}` already belongs to keys.
+
+**Get-or-set (cache-aside):** one call instead of a GET and, on a miss, a PUT.
+The server can't load data itself (it doesn't know where the data comes from),
+so the client sends the value it would store. If the key exists, the stored
+value comes back and isn't overwritten (`from_cache: true`); if not, the sent
+value is stored (`from_cache: false`). It reads with `get_cache`, not
+`is_exist`, so a hit is counted once and LFU moves the key one shelf. It runs
+under the lock, so two calls for the same missing key store only the first
+value. It suits values that are cheap to send; for expensive ones the client
+should still do GET, then load, then PUT.
+
+**Refresh-ahead:** when a key with a TTL is read with less than
+`refresh_threshold` (default 20%) of its full TTL left, the GET response
+includes `"refresh": true`. The client that gets it fetches a fresh value from
+its own source and stores it with PUT (or EXPIRE). The key gets new time
+before it expires, so a popular key never reaches a moment where every reader
+misses and goes to the database at once. Everyone else keeps getting the
+current value.
+- **A flag, not a server-side refresh:** the server doesn't know where the data
+  comes from. Refreshing on the server would need a registered loader (a URL to
+  call), a lot more code, and failure handling.
+- **Only one reader is told:** `CacheEntry.refresh_pending` becomes `True` with
+  the first flag, so not every reader refreshes the same key. PUT creates a new
+  entry (back to `False`); EXPIRE resets it.
+- **`full_ttl` is stored on the entry:** the threshold is a percentage of the
+  key's full TTL. `expires_at - created_at` can't be used, because EXPIRE
+  changes `expires_at` and not `created_at`. `full_ttl` is set by `put_cache`
+  (the client's TTL, or the namespace's default) and by `update_ttl`.
+- A percentage, not a fixed number of seconds, so it fits every TTL: a fixed
+  20 seconds would flag a key with a 10-second TTL from the moment it's saved.
+
+**Testing:** atomic MSET under LFU, checked to fail when MSET is a loop of PUTs;
+a too-big batch leaves the namespace unchanged; MGET/MDELETE with a missing key
+(and the hit/miss counts); KEYS paging, checked to fail without sorting;
+get-or-set (missing, existing, too large); refresh-ahead with a fake clock
+(no flag at 50 seconds left, a flag for the first reader at 15, none for the
+second, a flag again after EXPIRE), checked to fail without `refresh_pending`;
+and all the new routes over HTTP.
+
+**Known limitations:**
+- KEYS scans and sorts every key in the namespace on every call, O(n log n).
+  Redis uses a cursor (`SCAN`) instead.
+- Offset paging shifts when a key is added or deleted between pages: a key can
+  be skipped or seen twice. A cursor based on the last key returned would fix it.
+- KEYS can list a key that expired but wasn't removed yet (by a read or the
+  sweep).
+- `limit` and `offset` aren't validated; a negative value counts from the end
+  of the list.
+- MGET and get-or-set read through `get_cache`, so they can use up the refresh
+  flag without telling the client. Then nobody is told, and the key simply
+  expires as it would without refresh-ahead. The same happens if the flagged
+  client never refreshes.
+- `refresh_threshold` isn't validated (e.g. 1.5 or a negative number).
+
+---
+
 ## 4. Concurrency Handling
 
-Not decided yet.
+**The problem:** FastAPI runs `def` routes in a thread pool, so several
+requests can run inside the store at the same time. Two PUTs that both read
+`memory_used = 108` and both write `108 + 54` leave it at 162 instead of 216.
+From then on the memory limit is wrong. The same kind of race exists in every
+structure that is updated in more than one step (the cache dictionary, the LFU
+shelves, the TTL heap, the stats).
+
+**Approach chosen:** one `threading.RLock` per store (`self.lock`). The whole
+body of every public `CacheStore` method runs inside `with self.lock:`, so
+only one request at a time changes or reads the data. The small helpers
+(`evict_until_fits`, `entry_size`, `lru`, `ttl`) are only called from methods
+that already hold the lock, so they don't take it themselves.
+
+**Why `RLock` and not `Lock`:** methods call other methods. `set_many` calls
+`put_cache`, `update_ttl` calls `get_cache`, `get_or_set` calls both. With a
+plain `Lock`, `set_many` holds the lock, `put_cache` waits for it, and nobody
+ever releases it: the server hangs. An `RLock` lets the thread that already
+holds it take it again; other threads still wait.
+
+**Why one lock and not one per namespace or per key:**
+- Simple, and impossible to take in the wrong order, so it can't deadlock.
+- An operation touches several structures together (the keys, `memory_used`,
+  the LFU shelves, the heap, the stats), and they must change as one step.
+- Every operation is short (O(1) or O(log n)), so requests wait very little.
+- Because of the GIL, separate locks would add little parallelism for
+  in-memory Python code.
+
+**What it gives:**
+- No lost updates: `memory_used` always matches the real total.
+- MSET and get-or-set are atomic: another request never sees half a batch, and
+  two get-or-set calls for the same missing key store only one value.
+
+**The background sweep:** `run_cleanup` runs on the event loop and calls
+`clean_cache`, which takes the same lock. So the sweep can't run in the middle
+of a request.
+
+**Testing:** 8 threads run 500 random operations each (PUT, GET, DELETE, MSET)
+on the same namespace. The test checks that no thread failed, that
+`memory_used` equals the sum of the entries' sizes, and that it is under the
+limit. The test makes Python switch threads very often
+(`sys.setswitchinterval`); with the lock removed it failed 10 runs out of 10.
+Without that setting it passed even with no lock, because Python switches
+threads too rarely for the race to appear.
+
+**Known limitations:**
+- One lock for everything: requests to different namespaces wait for each
+  other too. Per-namespace locks would help if this ever showed up as a
+  bottleneck.
+- The sweep holds the lock while it scans every key (O(n)), so all requests
+  wait for it. It also runs on the event loop, so while it waits for the lock
+  it blocks the loop. Sweeping in small batches, or in a thread, would fix both.
+- The routes check `namespace in store.namespaces` before calling the store,
+  outside the lock. If the namespace is deleted between the check and the
+  call, the request fails with 500. Doing the check inside the store method
+  would close the gap.
+- The data is per process. Running with several workers would give each worker
+  its own separate cache; the service must run with one worker.
 
 ---
 

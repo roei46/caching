@@ -10,6 +10,14 @@ class PutRequest(BaseModel):
     ttl_seconds: int | None = None
 
 
+class KeysRequest(BaseModel):
+    keys: list[str]
+
+
+class MSetRequest(BaseModel):
+    items: dict[str, PutRequest]
+
+
 @dataclass
 class CacheEntry:
     value: Any
@@ -18,6 +26,8 @@ class CacheEntry:
     access_count: int
     created_at: float
     expires_at: float | None = None
+    full_ttl: float | None = None
+    refresh_pending: bool = False
 
 
 class EvictionPolicy(StrEnum):
@@ -32,6 +42,7 @@ class NamespaceConfig:
     max_memory_bytes: int = 1_000_000
     max_keys: int | None = None
     default_ttl_seconds: int | None = None
+    refresh_threshold: float = 0.2
 
 
 @dataclass
